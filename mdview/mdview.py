@@ -8,8 +8,11 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
+import tempfile
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -19,11 +22,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HOST = "127.0.0.1"
-PORT = 47321
+PORT = int(os.environ.get("MDVIEW_PORT", "47321"))
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 VENDOR = STATIC / "vendor"
-STATE = Path.home() / ".local" / "share" / "mdview"
+STATE = Path(os.environ.get("MDVIEW_STATE") or Path.home() / ".local" / "share" / "mdview")
 VENDORS = {
     "marked.min.js": "https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js",
     "mermaid.min.js": "https://cdn.jsdelivr.net/npm/mermaid@12.3.0/dist/mermaid.min.js",
@@ -35,6 +38,9 @@ VENDOR_SHA256 = {
     "purify.min.js": "f69a46022ab1f53e969c8ebbca98172c8995785a9b3be72ea4a12d25b1a1bf67",
 }
 ROOTS = STATE / "roots"
+STATE_FILE = STATE / "state.json"
+RECENT_MAX = 20
+LOCK = threading.Lock()
 ALLOWED_HOSTS = {f"{HOST}:{PORT}", f"localhost:{PORT}"}
 ALLOWED_ORIGINS = {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
 SKIP_NAMES = {
@@ -156,7 +162,9 @@ def _list_dir(directory: Path) -> list[dict]:
     return entries
 
 
-def page_url(path: Path) -> str:
+def page_url(path: Path | None) -> str:
+    if path is None:
+        return f"http://{HOST}:{PORT}/"
     quoted = urllib.parse.quote(str(path), safe="/")
     return f"http://{HOST}:{PORT}/?path={quoted}"
 
@@ -221,6 +229,82 @@ def _inside(path: Path) -> bool:
     return False
 
 
+def _load() -> dict:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    bookmarks = [p for p in data.get("bookmarks", []) if isinstance(p, str)]
+    recent = [r for r in data.get("recent", []) if isinstance(r, dict) and isinstance(r.get("path"), str)]
+    return {"bookmarks": bookmarks, "recent": recent}
+
+
+def _save(data: dict) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=STATE, prefix="state.")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE_FILE)
+
+
+def add_recent(path: Path) -> None:
+    with LOCK:
+        data = _load()
+        text = str(path.resolve())
+        entry = {"path": text, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        data["recent"] = ([entry] + [r for r in data["recent"] if r["path"] != text])[:RECENT_MAX]
+        _save(data)
+
+
+def toggle_bookmark(path: Path, want: bool | None = None) -> bool:
+    with LOCK:
+        data = _load()
+        text = str(path.resolve())
+        on = text not in data["bookmarks"] if want is None else want
+        data["bookmarks"] = [p for p in data["bookmarks"] if p != text]
+        if on:
+            data["bookmarks"].append(text)
+        _save(data)
+        return on
+
+
+def _title(path: Path) -> str:
+    """First Markdown heading of a file (or of a folder's README.md); else the last path segment."""
+    fallback = path.name or str(path)
+    target = path / "README.md" if path.is_dir() else path
+    if target.suffix.lower() not in MARKDOWN:
+        return fallback
+    try:
+        with open(target, "rb") as handle:
+            head = handle.read(8192).decode("utf-8", errors="ignore")
+    except OSError:
+        return fallback
+    fenced = False
+    for line in head.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced:
+            match = re.match(r"#\s+(.+?)\s*#*\s*$", line) or re.match(r"title:\s*[\"']?(.+?)[\"']?\s*$", line)
+            if match:
+                return re.sub(r"[`*_]", "", match.group(1)).strip() or fallback
+    return fallback
+
+
+def _visible(paths: list[str]) -> list[Path]:
+    found = []
+    for text in paths:
+        try:
+            path = Path(text).resolve(strict=True)
+        except OSError:
+            continue
+        if _inside(path):
+            found.append(path)
+    return found
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "mdview"
 
@@ -237,10 +321,43 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def do_POST(self) -> None:
+        if not self._permitted():
+            return
+        if urllib.parse.urlparse(self.path).path != "/bookmark":
+            self._bytes(404, b"not found", "text/plain; charset=utf-8")
+            return
+        if self.headers.get("Origin") not in ALLOWED_ORIGINS:
+            self._bytes(403, b"forbidden", "text/plain; charset=utf-8")
+            return
+        if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+            self._bytes(415, b"json only", "text/plain; charset=utf-8")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+            requested = json.loads(self.rfile.read(length)).get("path") if 0 < length <= 4096 else None
+            found = Path(requested).resolve(strict=True)
+        except (ValueError, TypeError, AttributeError, OSError):
+            self._bytes(400, b"bad request", "text/plain; charset=utf-8")
+            return
+        if not found.is_absolute() or not _inside(found):
+            self._bytes(403, b"forbidden", "text/plain; charset=utf-8")
+            return
+        self._json(200, {"bookmarked": toggle_bookmark(found)})
+
     def do_GET(self) -> None:
         if not self._permitted():
             return
         path = urllib.parse.urlparse(self.path).path
+        if path == "/bookmark":
+            self.send_response(405)
+            self.send_header("Allow", "POST")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/state":
+            self._state()
+            return
         if path == "/health":
             self._bytes(200, b"ok", "text/plain; charset=utf-8")
             return
@@ -346,6 +463,21 @@ class Handler(BaseHTTPRequestHandler):
             },
         )
 
+    def _state(self) -> None:
+        data = _load()
+        recent = {r["path"]: r.get("time", "") for r in data["recent"]}
+        mark = lambda p: {"name": p.name or str(p), "title": _title(p), "path": str(p), "kind": "dir" if p.is_dir() else "file"}
+        self._json(
+            200,
+            {
+                "bookmarks": [mark(p) | {"label": _pretty(p)} for p in _visible(data["bookmarks"])],
+                "recent": [
+                    mark(p) | {"label": _pretty(p), "time": recent.get(str(p), "")}
+                    for p in _visible([r["path"] for r in data["recent"]])
+                ],
+            },
+        )
+
     def _json(self, status: int, payload: dict) -> None:
         self._bytes(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
@@ -441,19 +573,29 @@ def serve() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Open Markdown in a browser page that follows file saves.")
     parser.add_argument("files", nargs="*", type=Path)
+    parser.add_argument("--bookmark", nargs="?", const=".", type=Path, metavar="PATH", help="bookmark a file or folder (default: current folder)")
     parser.add_argument("--no-open", action="store_true", help="print the URL without opening a browser")
     if len(sys.argv) > 1 and sys.argv[1] == "serve":
         serve()
         return
     args = parser.parse_args()
-    if not args.files:
-        parser.error("give at least one Markdown file")
+    if args.bookmark is not None:
+        target = args.bookmark.expanduser().resolve(strict=True)
+        allow_root(_project_root(target))
+        toggle_bookmark(target, True)
+        print(f"mdview: bookmarked {target}")
+        return
     for file in args.files:
         found = file.expanduser().resolve(strict=True)
         if not found.is_file():
             raise SystemExit(f"mdview: not a file: {found}")
         allow_root(_project_root(found))
+        add_recent(found)
     ensure_server()
+    if not args.files:
+        print(page_url(None))
+        if not args.no_open:
+            webbrowser.open(page_url(None))
     for file in args.files:
         found = file.expanduser().resolve(strict=True)
         url = page_url(found)

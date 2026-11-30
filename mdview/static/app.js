@@ -4,6 +4,7 @@ const browser = document.querySelector("#browser");
 const browseButton = document.querySelector("#browse");
 const closeButton = document.querySelector("#browse-close");
 const upButton = document.querySelector("#browse-up");
+const starButton = document.querySelector("#star");
 const scrim = document.querySelector("#browse-scrim");
 const rootLabel = document.querySelector("#browser-root");
 const sourcePath = new URLSearchParams(location.search).get("path") || "";
@@ -41,6 +42,7 @@ let parentPath = "";
 let treeReady = false;
 let activeDiagram = null;
 let overlayDiagram = null;
+const bookmarks = new Set();
 const listings = new Map();
 const expanded = new Set();
 
@@ -229,7 +231,6 @@ function bindDiagram(view, media, wheelZooms) {
   }
 
   measure();
-  layout();
   if (!wheelZooms) {
     const style = getComputedStyle(view);
     const extra =
@@ -237,8 +238,13 @@ function bindDiagram(view, media, wheelZooms) {
       parseFloat(style.paddingBottom) +
       parseFloat(style.borderTopWidth) +
       parseFloat(style.borderBottomWidth);
-    view.style.setProperty("--diagram-frame", `${Math.ceil(baseH + extra)}px`);
+    const sideX = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + 2;
+    const maxH = Math.min(window.innerHeight * 0.85, 1000) - extra;
+    const fitW = (view.clientWidth - sideX) / baseW;
+    scale = home = Math.min(2, Math.max(0.2, Math.min(fitW, maxH / baseH)));
+    view.style.setProperty("--diagram-frame", `${Math.ceil(baseH * scale + extra)}px`);
   }
+  layout();
 
   view.addEventListener("wheel", (event) => {
     if (!(wheelZooms || event.ctrlKey || event.metaKey)) return;
@@ -313,6 +319,12 @@ async function show(text, contentType) {
     mountImages();
   } else if (/\.(?:md|markdown)$/i.test(sourcePath)) {
     doc.innerHTML = DOMPurify.sanitize(marked.parse(text));
+    doc.querySelectorAll("table").forEach((table) => {
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      table.replaceWith(wrap);
+      wrap.append(table);
+    });
     assignHeadingIds();
     rewriteLinks();
     await drawDiagrams();
@@ -339,11 +351,70 @@ function fail(message) {
   }
 }
 
-async function refresh() {
-  if (!sourcePath) {
-    fail("Pass a file to mdview.");
-    return;
+async function loadState() {
+  const response = await fetch("/state", { cache: "no-store" });
+  if (!response.ok) return null;
+  const data = await response.json();
+  bookmarks.clear();
+  data.bookmarks.forEach((item) => bookmarks.add(item.path));
+  return data;
+}
+
+function paintStars() {
+  starButton.setAttribute("aria-pressed", String(bookmarks.has(sourcePath)));
+  starButton.innerHTML = bookmarks.has(sourcePath) ? "&#9733;" : "&#9734;";
+  document.querySelectorAll(".star[data-star]").forEach((button) => {
+    const on = bookmarks.has(button.dataset.star);
+    button.setAttribute("aria-pressed", String(on));
+    button.textContent = on ? "\u2605" : "\u2606";
+  });
+}
+
+async function toggleStar(path) {
+  const response = await fetch("/bookmark", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+  if (!response.ok) return;
+  const data = await response.json();
+  if (data.bookmarked) bookmarks.add(path);
+  else bookmarks.delete(path);
+  paintStars();
+}
+
+function homeSection(title, items, withTime) {
+  const heading = document.createElement("h2");
+  heading.textContent = title;
+  const list = document.createElement("ul");
+  for (const item of items) {
+    const li = document.createElement("li");
+    const link = document.createElement("a");
+    link.href = `/?path=${encodeURIComponent(item.path)}`;
+    link.textContent = (item.kind === "dir" ? "\u{1F4C1} " : "") + (item.title || item.name);
+    const where = document.createElement("small");
+    const when = withTime && item.time ? `  \u00B7  ${item.time.replace("T", " ").slice(0, 16)}` : "";
+    where.textContent = item.label + when;
+    li.append(link, where);
+    list.append(li);
   }
+  if (!items.length) list.append(note("Nothing yet."));
+  return [heading, list];
+}
+
+async function showHome() {
+  document.title = "mdview";
+  const data = await loadState();
+  if (!data) return fail("Could not read bookmarks.");
+  const title = document.createElement("h1");
+  title.textContent = "mdview";
+  doc.classList.add("home");
+  doc.replaceChildren(title, ...homeSection("Bookmarks", data.bookmarks, false), ...homeSection("Recent", data.recent, true));
+  initial = false;
+}
+
+async function refresh() {
+  if (!sourcePath) return;
   if (document.hidden) return;
   const response = await fetch(`/raw?path=${encodeURIComponent(sourcePath)}`, {
     cache: "no-store",
@@ -351,6 +422,12 @@ async function refresh() {
   });
   if (response.status === 304) return;
   if (!response.ok) {
+    const body = response.status === 404 ? await response.text() : "";
+    if (body === "not a file") {
+      if (browser.hidden) setPanel(true);
+      fail("Pick a file from the sidebar.");
+      return;
+    }
     fail(response.status === 404 ? "File is not there." : "Could not read the file.");
     return;
   }
@@ -457,6 +534,7 @@ function renderTree() {
   const box = document.createElement("div");
   box.append(renderDir(root, 0));
   tree.replaceChildren(box);
+  paintStars();
 }
 
 function renderDir(path, depth) {
@@ -483,7 +561,13 @@ function renderDir(path, depth) {
       button.dataset.dir = entry.path;
       button.setAttribute("aria-expanded", String(open));
       button.append(icon("chevron"), label(entry.name));
-      row.append(button);
+      const star = document.createElement("button");
+      star.type = "button";
+      star.className = "star";
+      star.dataset.star = entry.path;
+      star.title = "Bookmark folder";
+      star.setAttribute("aria-label", `Bookmark ${entry.name}`);
+      row.append(button, star);
       item.append(row);
       if (open) item.append(renderDir(entry.path, depth + 1));
     } else {
@@ -517,6 +601,11 @@ function label(name) {
 }
 
 tree.addEventListener("click", (event) => {
+  const star = event.target.closest("[data-star]");
+  if (star) {
+    toggleStar(star.dataset.star);
+    return;
+  }
   const button = event.target.closest("[data-dir]");
   if (!button) return;
   toggleDir(button.dataset.dir);
@@ -551,6 +640,14 @@ document.addEventListener("keydown", (event) => {
 });
 
 if (sessionStorage.getItem("mdview.panel") === "open") setPanel(true);
+starButton.addEventListener("click", () => toggleStar(sourcePath));
+if (sourcePath) {
+  document.querySelector("#home-link").hidden = false;
+  starButton.hidden = false;
+  loadState().then(paintStars);
+} else {
+  showHome();
+}
 refresh();
 setInterval(refresh, 1000);
 document.addEventListener("visibilitychange", () => {
